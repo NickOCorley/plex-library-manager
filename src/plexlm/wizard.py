@@ -3,22 +3,16 @@ from __future__ import annotations
 
 import getpass
 import os
-from typing import Callable, Optional
-
-import yaml
+from typing import Callable, List, Optional
 
 from . import config as C
-from . import discovery
-
-HEADER = """# Plex Library Manager settings (written by `plexlm setup`; safe to edit by hand).
-# Full list of options: /usr/share/doc/plex-library-manager/config.example.yaml
-"""
+from . import discovery, notify
 
 
 class Wizard:
     def __init__(self, path: str, ask: Callable[[str], str] = input, say: Callable[[str], None] = print,
-                 session=None):
-        self.path, self._ask, self.say, self.session = path, ask, say, session
+                 session=None, detect: Callable[[], List[str]] = discovery.detect_media_apps):
+        self.path, self._ask, self.say, self.session, self.detect = path, ask, say, session, detect
 
     def ask(self, question: str, default: str = '') -> str:
         suffix = f' [{default}]' if default else ''
@@ -42,14 +36,13 @@ class Wizard:
         return default if not a else a.startswith('y')
 
     def run(self) -> int:
-        existing = {}
-        if os.path.exists(self.path):
-            with open(self.path, encoding='utf-8') as fh:
-                existing = yaml.safe_load(fh) or {}
+        existing = C.read_raw(self.path)
+        if existing:
             self.say(f'Updating existing settings in {self.path} (press Enter to keep a value).')
         plex_raw = dict(existing.get('plex') or {})
         subs_raw = dict(existing.get('subtitles') or {})
         os_raw = dict(subs_raw.get('opensubtitles') or {})
+        notify_raw = dict(existing.get('notify') or {})
 
         # ---- Plex
         url = plex_raw.get('url', 'http://127.0.0.1:32400')
@@ -86,6 +79,20 @@ class Wizard:
         else:
             self.say('No Movie or TV libraries found. Add them in Plex, then run `sudo plexlm setup` again.')
 
+        # ---- programs that manage the same files
+        rename = bool(existing.get('rename', True))
+        skip = list(existing.get('skip_libraries') or [])
+        apps = self.detect()
+        if apps:
+            self.say(f'\nFound {", ".join(apps)} on this machine. If they manage or seed your library files, '
+                     f'renaming them here would confuse them (and break seeding).')
+            rename = self.yes('Rename and reorganise files? Answer no to only clear junk and fetch subtitles',
+                              False if 'rename' not in existing else rename)
+            names = [lib['name'] for lib in libs]
+            answer = self.ask(f'Libraries to leave completely alone, comma separated ({", ".join(names)}), '
+                              f'or Enter for none', ', '.join(skip))
+            skip = [x.strip() for x in answer.split(',') if x.strip()]
+
         # ---- behaviour
         self.say('')
         current_mode = existing.get('mode', 'report')
@@ -99,48 +106,53 @@ class Wizard:
         self.say('Create an API key at https://www.opensubtitles.com/en/consumers - or press Enter to skip.')
         api_key = self.ask('OpenSubtitles API key', os_raw.get('api_key', ''))
         username = password = ''
-        langs = subs_raw.get('languages', ['en'])
+        langs = subs_raw.get('languages') or [C.system_language()]
         if api_key:
             username = self.ask('OpenSubtitles username', os_raw.get('username', ''))
             password = self.secret('OpenSubtitles password', os_raw.get('password', ''))
             langs = [x.strip() for x in self.ask('Subtitle languages (comma separated)',
                                                   ','.join(langs)).split(',') if x.strip()]
 
+        # ---- notifications
+        self.say('\nGet a short message after each run (or only when something needs attention):')
+        self.say('  a Discord webhook URL, an ntfy topic URL (https://ntfy.sh/your-topic), or e-mail as')
+        self.say('  smtp://user:password@mail.example.com:587/?to=you@example.com')
+        current_urls = notify_raw.get('urls') or []
+        if isinstance(current_urls, str):
+            current_urls = [current_urls]
+        answer = self.ask('Notification URL (Enter to skip, "none" to remove)', ', '.join(current_urls))
+        urls = [] if answer.lower() == 'none' else [u.strip() for u in answer.split(',') if u.strip()]
+        for u in urls:
+            if notify.kind_of(u) == 'unknown':
+                self.say(f'  Warning: "{u}" does not look like a URL this tool can send to.')
+
         auto_update = self.yes('Install updates automatically?',
                                bool((existing.get('updates') or {}).get('auto_install', True)))
 
-        cfg = {k: v for k, v in existing.items() if k not in ('mode', 'plex', 'subtitles', 'updates')}
+        cfg = {k: v for k, v in existing.items()
+               if k not in ('mode', 'plex', 'subtitles', 'updates', 'notify', 'rename', 'skip_libraries')}
         cfg.setdefault('libraries', 'auto')
         cfg['mode'] = mode
+        cfg['rename'] = rename
+        if skip:
+            cfg['skip_libraries'] = skip
         cfg['plex'] = {**plex_raw, 'url': url, 'token': 'auto' if found and token in ('', 'auto') else token}
         if path_map:
             cfg['plex']['path_map'] = path_map
         cfg['subtitles'] = {**subs_raw, 'enabled': bool(api_key), 'languages': langs,
                             'opensubtitles': {'api_key': api_key, 'username': username, 'password': password}}
+        cfg['notify'] = {**notify_raw, 'urls': urls}
         cfg['updates'] = {**(existing.get('updates') or {}), 'auto_install': auto_update}
-        self.write(cfg)
+        C.save_raw(self.path, cfg)
         try:
             C.load(self.path)
         except C.ConfigError as e:
             self.say(f'Warning: the saved settings have a problem: {e}')
             return 1
         self.say(f'\nSaved {self.path}.')
+        if urls:
+            self.say('Send a test notification with: sudo plexlm check --notify-test')
         return 0
-
-    def write(self, cfg: dict) -> None:
-        folder = os.path.dirname(self.path) or '.'
-        os.makedirs(folder, exist_ok=True)
-        tmp = self.path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            fh.write(HEADER)
-            yaml.safe_dump(cfg, fh, sort_keys=False, allow_unicode=True)
-        os.chmod(tmp, 0o640)                   # contains passwords: root + the service group only
-        if hasattr(os, 'chown') and hasattr(os, 'geteuid') and os.geteuid() == 0:
-            try:
-                os.chown(tmp, 0, os.stat(folder).st_gid)
-            except OSError:
-                pass
-        os.replace(tmp, self.path)
 
 
 def run(path: str, session=None, ask: Optional[Callable[[str], str]] = None) -> int:

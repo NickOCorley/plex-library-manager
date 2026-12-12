@@ -35,13 +35,24 @@ SEASON_DIR = re.compile(r'(?i)(?:^|[ ._\-])(?:season[ ._]?(\d{1,2})|s(\d{1,2}))(
 SEASON_RANGE = re.compile(r'(?i)s\d{1,2}\s*-\s*s?\d')
 
 EP_PATTERNS = [
-    # S01E02, S01E02-E03, S04E96C (lettered part); "0S01E00" seen in the wild is allowed.
-    re.compile(r'(?i)(?<![a-z1-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?:([a-d])(?![a-z]))?(?:[ ._-]?-?e(\d{1,3}))?(?![0-9])'),
+    # S01E02, S01E02-E03, S04E96C (lettered part), S01E1071 (long anime); "0S01E00" seen in the wild is allowed.
+    re.compile(r'(?i)(?<![a-z1-9])s(\d{1,2})[ ._-]?e(\d{1,4})(?:([a-d])(?![a-z]))?(?:[ ._-]?-?e(\d{1,4}))?(?![0-9])'),
     re.compile(r'(?i)(?<![a-z0-9])s-(\d{1,2})-e-(\d{1,3})(?![0-9])'),
     re.compile(r'(?i)season (\d{1,2}) episode (\d{1,3})(?![0-9])'),
     re.compile(r'(?i)(?<![a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9])'),
 ]
 PART_RE = re.compile(r'(?i) - part ([a-d])(?![a-z])')
+# Daily shows: The.Daily.Show.2024.03.15 / "Show (1996) - 2024-03-15"
+DATE_EP = re.compile(r'(?<![0-9])((?:19|20)\d{2})[ ._-](0[1-9]|1[0-2])[ ._-](0[1-9]|[12]\d|3[01])(?![0-9])')
+# Anime/absolute numbering: "[Group] One Piece - 1071 [1080p]"
+ABS_EP = re.compile(r'^(?:\[[^\]]*\]\s*)*(?P<title>[^\[\]]*?\S)\s+-\s+(?P<ep>\d{1,4})(?:v\d)?\s*(?:[\[(].*)?$')
+# A movie split over several files: Heat.1995.CD1 / "Heat (1995) - pt1"
+MOVIE_PART = re.compile(r'(?i)[ ._\-\[(]+(?:cd|dis[ck]|dvd|part|pt)[ ._-]?([1-9])(?=$|[ ._\-\])])')
+# Plex's own names for extras sitting next to the movie: "Elf (2003)-trailer.mkv"
+EXTRA_SUFFIX = re.compile(r'(?i)-(trailer|behindthescenes|deleted|featurette|interview|scene|short|other)$')
+EXTRA_SUFFIX_DIRS = {'trailer': 'Trailers', 'behindthescenes': 'Behind The Scenes', 'deleted': 'Deleted Scenes',
+                     'featurette': 'Featurettes', 'interview': 'Interviews', 'scene': 'Scenes', 'short': 'Shorts',
+                     'other': 'Other'}
 
 Episode = Tuple[int, int, Optional[int], Optional[str]]   # season, episode, second episode, part letter
 
@@ -145,9 +156,54 @@ def parse_episode(text: str) -> Optional[Episode]:
     return None
 
 
+def parse_date_episode(text: str) -> Optional[Tuple[int, int, int]]:
+    m = DATE_EP.search(text)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def parse_absolute_episode(stem: str) -> Optional[int]:
+    """'[SubsPlease] One Piece - 1071 (1080p)' -> 1071. Numbers that look like years are refused."""
+    m = ABS_EP.match(stem)
+    if not m:
+        return None
+    n = int(m.group('ep'))
+    return None if 1900 <= n <= 2099 else n
+
+
 def episode_match_start(text: str) -> Optional[int]:
     starts = [m.start() for rx in EP_PATTERNS for m in [rx.search(text)] if m]
+    m = DATE_EP.search(text)
+    if m:
+        starts.append(m.start())
     return min(starts) if starts else None
+
+
+def movie_part(stem: str) -> Optional[Tuple[str, int]]:
+    """'Heat.1995.CD2' -> ('Heat.1995', 2). Only counts after the year (or at the very end without one), so
+    titles such as 'Deathly Hallows Part 1 (2010)' are not mistaken for split files."""
+    matches = list(MOVIE_PART.finditer(stem))
+    if not matches:
+        return None
+    m = matches[-1]
+    year = YEAR_RE.search(stem, 1)
+    if year and m.start() < year.start():
+        return None
+    if not year and m.end() != len(stem):
+        return None
+    return (stem[:m.start()] + stem[m.end():]).strip(' .-_'), int(m.group(1))
+
+
+def extra_suffix(stem: str) -> Optional[str]:
+    """Plex extras folder for 'Name-trailer' style files, else None."""
+    m = EXTRA_SUFFIX.search(stem)
+    return EXTRA_SUFFIX_DIRS[m.group(1).lower()] if m else None
+
+
+def safe_title(title: str) -> str:
+    """A title (e.g. from Plex) made safe as a folder name on Linux and Windows shares."""
+    t = title.replace(':', ' -').replace('/', '-').replace('\\', '-')
+    t = BAD_CHARS.sub('', t)
+    return re.sub(r'\s+', ' ', t).strip(' .')
 
 
 def season_of_dirs(dirs: Sequence[str]) -> Optional[int]:

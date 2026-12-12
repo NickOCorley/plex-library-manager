@@ -4,13 +4,16 @@ Keeps a Plex library tidy without you lifting a finger:
 
 - **Renames** movies and TV shows to the layout Plex matches best:
   `Movies/Dune (2021)/Dune (2021).mkv` and `TV Shows/Bluey (2018)/Season 01/Bluey (2018) - S01E01.mkv`.
-  Splits box sets into separate movies, merges shows spread over several folders, files bonus material
-  into `Featurettes` / `Deleted Scenes`, tags Extended/Director's Cut editions.
+  Uses the exact title and year Plex already matched when there is one. Splits box sets into separate movies,
+  names split movies `- pt1`/`- pt2`, merges shows spread over several folders, files bonus material into
+  `Featurettes` / `Deleted Scenes` / `Trailers`, tags Extended/Director's Cut editions, and handles daily shows
+  (`Show - 2024-03-15`) and anime numbering.
 - **Cleans out junk**: torrent ads (`.txt`, `.nfo`, `RARBG_DO_NOT_MIRROR.exe`, YTS posters), samples, screenshots,
   foreign-language subtitles and duplicate episodes. Nothing is deleted: junk is *moved* to a `_PlexCleanup`
-  folder next to the library, and every run can be undone.
+  folder on the same share as the library, and every run can be undone.
 - **Downloads missing subtitles** from OpenSubtitles (skipping videos that already have them, inside or out).
-- **Tells Plex to rescan** the libraries it changed.
+- **Tells Plex to rescan** the libraries it changed, lists what Plex couldn't match, and can **notify you**
+  (Discord, ntfy, e-mail) after each run.
 
 It runs nightly on the Plex server, survives reboots, finds your libraries by asking Plex, and updates itself
 from GitHub Releases.
@@ -24,8 +27,12 @@ curl -fsSL https://github.com/NickOCorley/plex-library-manager/releases/latest/d
 ```
 
 The installer downloads the newest release, verifies its checksum, installs it with `apt`, and walks you through
-a short setup (preview or apply mode, an optional OpenSubtitles account, automatic updates). That's it: the
-libraries and Plex token are read from Plex itself.
+a short setup (preview or apply mode, an optional OpenSubtitles account, notifications, automatic updates).
+That's it: the libraries and Plex token are read from Plex itself.
+
+**Using Sonarr, Radarr or seeding torrents from the library?** Setup notices them and offers junk-only mode
+(`rename: false`): it then never moves, renames or removes a video, so those programs and your torrents keep
+working, and it only clears junk and fetches subtitles. You can also leave whole libraries alone.
 
 Requirements: Ubuntu 22.04+ or Debian 12+ with systemd, and Plex installed on the same machine (Docker works too,
 see [Plex in Docker](#plex-in-docker)). Your media folders must be visible on the server, which they already are if
@@ -41,35 +48,61 @@ ls /var/lib/plexlm/reports/
 less /var/lib/plexlm/reports/<newest>_Movies.txt
 ```
 
-Each report lists every rename (old → new), everything headed for the cleanup folder, and a "NEEDS A LOOK"
-section (missing years, guessed show names, duplicates). Fix anything odd with an
-[override](#when-a-name-comes-out-wrong), then switch to apply mode with `sudo plexlm setup` (or set
-`mode: apply` in `/etc/plexlm/config.yaml`).
+Each report starts with what's **new since the last report**, then lists every rename (old → new), everything
+headed for the cleanup folder, and a "NEEDS A LOOK" section (missing years, guessed show names, duplicates,
+items Plex couldn't match). Nights with nothing to do write no report. Fix anything odd with
+`sudo plexlm rename` (see [below](#when-a-name-comes-out-wrong)), then switch on changes with
+`sudo plexlm mode apply`.
 
 ## Everyday commands
 
 | Command | What it does |
 |---|---|
+| `sudo plexlm status` | Last and next run, changes waiting, cleanup folder size, newer version? |
 | `sudo plexlm plan` | Write a fresh report now, change nothing |
+| `sudo plexlm mode apply` / `preview` | Switch between making changes and only reporting |
+| `sudo plexlm rename "<current>" "Title (Year)"` | Fix a name the automatic naming gets wrong |
 | `sudo systemctl start plexlm` | Do a full run now (same as the nightly one) |
 | `sudo plexlm history` | List past runs that changed files |
 | `sudo plexlm undo <log file>` | Put every file from that run back where it was |
-| `sudo plexlm check` | Check Plex, folders, OpenSubtitles login, updates |
+| `sudo plexlm check` | Check Plex, folders, write access, OpenSubtitles, notifications (`--notify-test`) |
 | `sudo plexlm setup` | Change settings |
 | `sudo plexlm self-update` | Install the newest release now (`--check` to only look) |
 | `journalctl -u plexlm` | Logs of the nightly runs |
 
 ## How it stays safe
 
-- **Nothing is deleted.** Junk goes to `_PlexCleanup` next to each library (e.g. `/mnt/media/_PlexCleanup`),
-  keeping the original folder structure. Empty it yourself when you're happy.
-- **Every run can be undone** exactly, from the change log in `/var/lib/plexlm/changes/`.
+- **Nothing is deleted.** Junk is moved into `_PlexCleanup/<library>/<date>/`, keeping the original folder
+  structure. Empty it yourself, or set `cleanup_retention_days` to delete folders older than that.
+- **Your server's disk is never used for media.** Junk is only ever *moved* within the same share; the app refuses
+  to copy files between disks. When each library is its own network mount, the cleanup folder lives inside the
+  library and a `.plexignore` keeps Plex from scanning it.
+- **Every run can be undone** exactly, from the change log in `/var/lib/plexlm/changes/`. The log is written move
+  by move, so even a run cut short by a reboot can be undone.
+- **It checks before it touches anything**: if the library can't be written to (wrong share permissions or mount
+  options) or the server's own disk is nearly full, that library is skipped with one clear error. A run also stops
+  after 25 failures in a row.
 - **Downloads in progress are left alone**: folders changed in the last hour, or holding `.part`/`.!qB` files,
   are skipped until a later night.
 - **Unmounted shares are detected**: a missing or empty library folder stops the run for that library.
 - **Existing files are never overwritten**: a second copy of a movie is kept as another Plex version
   (`Dune (2021) - v2.mkv`); for duplicate episodes the larger file is kept and the other moved to cleanup.
 - **It runs as the Plex user**, so it can touch exactly what Plex can.
+
+## Notifications
+
+Run `sudo plexlm setup` and paste a URL, or list them under `notify.urls` in the config:
+
+| Service | URL |
+|---|---|
+| Discord | the channel's webhook URL (`https://discord.com/api/webhooks/...`) |
+| ntfy (phone/desktop push) | `https://ntfy.sh/your-topic` or `ntfy://your-server/topic` |
+| E-mail | `smtp://user:password@mail.example.com:587/?to=you@example.com` (`smtps://` for port 465) |
+| Anything else | any `https://` URL receives a JSON POST `{"title": ..., "message": ...}` |
+
+By default (`notify.when: changes`) you hear about runs that changed something, found something new, or hit a
+problem such as an unmounted share; `always` and `errors` are the other choices. Test with
+`sudo plexlm check --notify-test`.
 
 ## Subtitles
 
@@ -92,15 +125,17 @@ background. Turn it off with `updates: {auto_install: false}` in the config (you
 
 ## When a name comes out wrong
 
-Add the item to `/etc/plexlm/overrides.yaml` (examples in
-`/usr/share/doc/plex-library-manager/overrides.example.yaml`):
+Names come from Plex's own match when it has one, otherwise from the file name. To fix one, use the current
+folder or file name as shown in the report:
 
-```yaml
-movies:
-  "The Star Chamber.mp4": "The Star Chamber (1983)"     # current file or folder name: wanted name
-tv:
-  "Bluey": "Bluey (2018)"
+```bash
+sudo plexlm rename "The Star Chamber.mp4" "The Star Chamber (1983)"
+sudo plexlm rename --tv "Bluey" "Bluey (2018)"
 ```
+
+This adds an entry to `/etc/plexlm/overrides.yaml`, which you can also edit by hand (examples in
+`/usr/share/doc/plex-library-manager/overrides.example.yaml`). For anime with absolute episode numbers, set the
+show's episode ordering to "Absolute" in Plex (the report reminds you).
 
 ## Media on a network share
 
@@ -110,13 +145,19 @@ and this tool see a normal folder. Plex can't use `\\server\share` paths on Linu
 ```bash
 sudo apt install cifs-utils
 sudo mkdir -p /mnt/media
-sudo sh -c 'printf "username=YOUR_USER\npassword=YOUR_PASSWORD\n" > /etc/smb-media.cred && chmod 600 /etc/smb-media.cred'
-echo '//10.5.10.18/Media /mnt/media cifs credentials=/etc/smb-media.cred,uid=plex,gid=plex,iocharset=utf8,vers=3.0,nofail,_netdev,x-systemd.automount 0 0' | sudo tee -a /etc/fstab
+sudo sh -c 'printf "username=YOUR_USER\npassword=YOUR_PASSWORD\ndomain=YOUR_DOMAIN\n" > /etc/smb-media.cred && chmod 600 /etc/smb-media.cred'
+echo '//10.5.10.18/Media /mnt/media cifs credentials=/etc/smb-media.cred,uid=plex,gid=plex,file_mode=0664,dir_mode=0775,iocharset=utf8,nofail,_netdev 0 0' | sudo tee -a /etc/fstab
 sudo mount -a
 ```
 
 Then add `/mnt/media/Movies` and `/mnt/media/TVShows` as libraries in Plex. Plex's automatic change detection
 doesn't work over network shares, which is why this tool asks Plex to rescan after each run.
+
+`uid=plex,gid=plex` matters: without it every file looks owned by root and the Plex user (which this tool runs as)
+gets "Permission denied" even when the share allows writing. If a Windows folder has the Read-only attribute set,
+add `noperm` too. After changing permissions on the server, remount
+(`sudo umount -l /mnt/media && sudo mount -a`); the old connection keeps the old permissions. Check with
+`sudo plexlm check`, which tries a write in every library.
 
 ## Plex in Docker
 
@@ -134,9 +175,10 @@ plex:
 ## Configuration
 
 Everything lives in `/etc/plexlm/config.yaml`. Every setting has a sensible default, and the fully commented
-reference is [`config.example.yaml`](config.example.yaml). Useful ones:
-`keep_subtitle_languages`, `subtitles.languages`, `min_age_minutes`, `quarantine_dir`, and `libraries` (if you'd
-rather list folders yourself than use `auto`).
+reference is [`config.example.yaml`](config.example.yaml). Useful ones: `rename`, `skip_libraries`,
+`use_plex_names`, `cleanup_retention_days`, `keep_subtitle_languages`, `subtitles.languages` (default: the server's
+language), `min_age_minutes`, `quarantine_dir`, and `libraries` (if you'd rather list folders yourself than use
+`auto`).
 
 ## Plex apt repository error
 

@@ -4,7 +4,12 @@
 
 # report = only write a report of what would change (start here and read the reports)
 # apply  = rename/move files, move junk to the cleanup folder, download subtitles, refresh Plex
+# Switch any time with:  sudo plexlm mode apply   /   sudo plexlm mode preview
 mode: report
+
+# false = never move, rename or remove a video; only clear junk (ads, samples, foreign subtitles) and fetch
+# subtitles. Use this when Sonarr/Radarr manage the files or a torrent client seeds straight from the library.
+rename: true
 
 # "auto" = every Movie and TV Show library folder configured in Plex (new libraries are picked up
 # automatically). Or list them yourself:
@@ -13,14 +18,27 @@ mode: report
 #     - {name: TV Shows, type: tv,     path: /mnt/media/TVShows}
 libraries: auto
 
-# Junk is MOVED here, never deleted. Empty means a "_PlexCleanup" folder next to each library
-# (/mnt/media/Movies -> /mnt/media/_PlexCleanup). Must be outside every library.
+# Libraries (by name or folder) to leave completely alone.
+skip_libraries: []
+
+# Name movies and shows the way Plex already matched them (exact title and year) instead of guessing from
+# the file name. Items Plex could not match are listed in the report either way.
+use_plex_names: true
+
+# Junk is MOVED here, never deleted, and never copied between disks. Empty means automatic:
+#   a "_PlexCleanup" folder next to the library when that is on the same disk/share, otherwise
+#   inside the library itself (hidden from Plex with a .plexignore file) - typical when each library is its
+#   own network mount. Each run gets a dated subfolder: _PlexCleanup/<library>/<YYYY-MM-DD>/
 quarantine_dir: ""
 
-# Reports, change logs (for undo), subtitle history and logs.
+# Permanently delete dated cleanup folders older than this many days. 0 = keep until you delete them.
+cleanup_retention_days: 0
+
+# Reports, change logs (for undo), subtitle history and logs. Small; never holds media.
 state_dir: /var/lib/plexlm
 
-# Hand-picked names for things the automatic naming gets wrong (see overrides.example.yaml).
+# Hand-picked names for things the automatic naming gets wrong. Add entries with:
+#   sudo plexlm rename "<current name>" "Title (Year)"
 overrides_file: /etc/plexlm/overrides.yaml
 
 # Folders changed more recently than this are assumed to still be downloading and are skipped.
@@ -30,6 +48,7 @@ min_age_minutes: 60
 sample_max_mb: 50
 
 # Subtitle files in other languages go to the cleanup folder. Unlabelled subtitles are kept.
+# Default: the server's language plus English.
 keep_subtitle_languages: [en]
 
 # Top-level names to leave completely alone (shell-style patterns, case-insensitive).
@@ -37,7 +56,7 @@ ignore: [".*", "Rubbish", "_PlexCleanup", "@eaDir", "#recycle", "$RECYCLE.BIN", 
 
 subtitles:
   enabled: true
-  languages: [en]               # OpenSubtitles codes: en, es, fr, pt-BR, ...
+  languages: [en]               # default: the server's language. OpenSubtitles codes: en, es, fr, pt-BR, ...
   hearing_impaired: avoid       # avoid | prefer | any
   skip_if_embedded: true        # needs ffprobe (installed with the package)
   max_downloads_per_run: 20     # free accounts get a small daily allowance; VIP gets more
@@ -48,6 +67,16 @@ subtitles:
     api_key: ""
     username: ""
     password: ""
+
+notify:
+  # Where to send a short summary after a run. Any number of:
+  #   https://discord.com/api/webhooks/...                     (Discord channel webhook)
+  #   https://ntfy.sh/your-topic   or   ntfy://your-server/topic  (phone/desktop push via ntfy)
+  #   smtp://user:password@mail.example.com:587/?to=you@example.com   (e-mail; smtps:// for SSL on 465)
+  #   any other https URL                                       (JSON POST {"title": ..., "message": ...})
+  urls: []
+  when: changes                 # changes = something changed, needs a look or failed | always | errors
+  # Test with: sudo plexlm check --notify-test
 
 plex:
   url: http://127.0.0.1:32400

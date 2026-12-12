@@ -5,6 +5,8 @@ import logging
 import os
 import re
 import xml.etree.ElementTree as ET
+import shutil
+import subprocess
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from . import plex
@@ -58,8 +60,67 @@ def libraries_from_plex(url: str, token: str, path_map: Optional[Mapping[str, st
             name = d.get('title', f'Library {d.get("key")}')
             if len(locs) > 1:
                 name = f'{name} ({i + 1})'
-            out.append({'name': name, 'type': kind, 'path': map_path(loc, path_map or {})})
+            out.append({'name': name, 'type': kind, 'path': map_path(loc, path_map or {}),
+                        'plex_key': str(d.get('key'))})
     return out
+
+
+def section_key_for(path: str, kind: str, sections: Sequence[dict], path_map: Mapping[str, str]) -> Optional[str]:
+    """The Plex section whose folders include this local library folder."""
+    want = 'movie' if kind == 'movies' else 'show'
+    for d in sections:
+        if d.get('type') != want:
+            continue
+        for loc in d.get('Location', []) or []:
+            if plex._overlap(map_path(loc.get('path', ''), path_map), path):
+                return str(d.get('key'))
+    return None
+
+
+def to_relative(paths: Mapping[str, str], base: str, path_map: Mapping[str, str]) -> Dict[str, str]:
+    """{Plex file path: value} -> {path relative to the library folder ('/'-separated): value}."""
+    root = base.replace('\\', '/').rstrip('/') + '/'
+    out = {}
+    for p, v in paths.items():
+        local = map_path(p, path_map).replace('\\', '/')
+        if local.lower().startswith(root.lower()):
+            out[local[len(root):]] = v
+    return out
+
+
+# Programs that manage or seed the files themselves: renaming behind their back breaks them.
+MEDIA_APPS = {
+    'sonarr': 'Sonarr', 'radarr': 'Radarr', 'lidarr': 'Lidarr', 'readarr': 'Readarr', 'whisparr': 'Whisparr',
+    'bazarr': 'Bazarr', 'qbittorrent': 'qBittorrent', 'transmission': 'Transmission', 'deluge': 'Deluge',
+    'rtorrent': 'rTorrent', 'sabnzbd': 'SABnzbd', 'nzbget': 'NZBGet',
+}
+
+
+def detect_media_apps(proc_dir: str = '/proc', docker: bool = True) -> List[str]:
+    """Names of download/library managers running on this machine (processes or Docker containers)."""
+    seen = set()
+    texts = []
+    if os.path.isdir(proc_dir):
+        for pid in os.listdir(proc_dir):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(os.path.join(proc_dir, pid, 'cmdline'), 'rb') as fh:
+                    texts.append(fh.read().replace(b'\0', b' ').decode('utf-8', 'replace').lower())
+            except OSError:
+                continue
+    if docker and shutil.which('docker'):
+        try:
+            out = subprocess.run(['docker', 'ps', '--format', '{{.Names}} {{.Image}}'], capture_output=True,
+                                 text=True, timeout=10)
+            texts.extend(out.stdout.lower().splitlines())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for text in texts:
+        for key, name in MEDIA_APPS.items():
+            if key in text:
+                seen.add(name)
+    return sorted(seen)
 
 
 def slug(name: str) -> str:

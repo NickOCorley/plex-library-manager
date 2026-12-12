@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plex-library-manager"
-version = "0.1.1"
+version = "0.2.0"
 description = "Keeps a Plex media library tidy (Plex naming, junk cleanup) and fetches missing subtitles from OpenSubtitles."
 readme = "README.md"
 requires-python = ">=3.10"

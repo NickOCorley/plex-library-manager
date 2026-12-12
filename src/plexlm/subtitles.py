@@ -125,6 +125,17 @@ def embedded_sub_langs(video_path: str) -> Optional[Set[str]]:
     return langs
 
 
+def _can_write(folder: str) -> bool:
+    probe = os.path.join(folder, '.plexlm-write-test')
+    try:
+        with open(fs.lp(probe), 'w'):
+            pass
+        os.remove(fs.lp(probe))
+        return True
+    except OSError:
+        return False
+
+
 def _write_atomic(path: str, data: bytes) -> None:
     tmp = path + '.plexlm-part'
     with open(fs.lp(tmp), 'wb') as fh:
@@ -143,6 +154,7 @@ def fetch_missing(targets: List[Target], cfg: SubtitlesConfig, client_factory: C
     probe_cache = probe_cache if probe_cache is not None else {}
     client = None
     primary = cfg.languages[0] if cfg.languages else 'en'
+    writable: Dict[str, bool] = {}
 
     for t in targets:
         have = existing_sub_langs(t.path)
@@ -182,6 +194,13 @@ def fetch_missing(targets: List[Target], cfg: SubtitlesConfig, client_factory: C
                 continue
             if len(summary.downloaded) >= cfg.max_downloads_per_run or summary.quota_hit:
                 return summary
+            folder = os.path.dirname(t.path)
+            if folder not in writable:
+                writable[folder] = _can_write(folder)
+            if not writable[folder]:
+                # don't spend the daily download allowance on a subtitle that can't be saved
+                summary.errors.append(f'{t.rel} [{lang}]: folder is not writable, skipped without downloading')
+                continue
             if client is None:
                 client = client_factory()
             params = {'languages': lang, 'query': t.title}

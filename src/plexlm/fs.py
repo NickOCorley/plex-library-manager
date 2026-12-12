@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import errno
 import os
-import shutil
-from typing import List
+from typing import List, Optional
 
 from .planner import Entry
 
@@ -47,14 +46,36 @@ def inventory(base: str) -> List[Entry]:
 
 
 def move(src: str, dst: str) -> None:
-    """Rename, falling back to copy+delete when src and dst are on different filesystems."""
+    """Rename within one filesystem. Never copies: moving between disks (e.g. from a NAS share to the server's
+    own disk) raises instead, so a small OS drive can never fill up with copies of media files."""
     os.makedirs(os.path.dirname(lp(dst)), exist_ok=True)
     try:
         os.rename(lp(src), lp(dst))
     except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
-        shutil.move(lp(src), lp(dst))
+        if e.errno == errno.EXDEV:
+            try:
+                os.rmdir(os.path.dirname(lp(dst)))     # don't leave an empty folder behind
+            except OSError:
+                pass
+            raise OSError(errno.EXDEV, 'refusing to copy between disks; the target must be on the same '
+                                       'share/disk as the source', dst) from e
+        raise
+
+
+def same_device(a: str, b: str) -> Optional[bool]:
+    """True/False when both paths (or their nearest existing parents) can be checked, else None."""
+    def dev(p: str) -> Optional[int]:
+        p = os.path.abspath(p)
+        while True:
+            try:
+                return os.stat(lp(p)).st_dev
+            except OSError:
+                parent = os.path.dirname(p)
+                if parent == p:
+                    return None
+                p = parent
+    da, db = dev(a), dev(b)
+    return None if da is None or db is None else da == db
 
 
 def same_file(a: str, b: str) -> bool:
