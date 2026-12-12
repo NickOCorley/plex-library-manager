@@ -1,0 +1,16 @@
+Package: plex-library-manager
+Version: @VERSION@
+Architecture: all
+Maintainer: NickOCorley <NickOCorley@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: python3 (>= 3.9), python3-yaml, python3-requests, systemd
+Recommends: ffmpeg
+Section: video
+Priority: optional
+Homepage: https://github.com/NickOCorley/plex-library-manager
+Description: keeps a Plex library tidy and fetches missing subtitles
+ Renames movie and TV folders/files to Plex's naming scheme, moves junk
+ (torrent ads, samples, foreign subtitles) to a cleanup folder, downloads
+ missing subtitles from OpenSubtitles and asks Plex to rescan. Runs nightly
+ from a systemd timer, reads library folders from the local Plex server,
+ and updates itself from GitHub Releases.

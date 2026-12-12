@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Plex Library Manager every night
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=15min
+# catch up after the machine was off or rebooting at 03:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

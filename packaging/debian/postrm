@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "purge" ]; then
+    # Settings, reports, change logs and the download cache. Your media and _PlexCleanup folders are untouched.
+    rm -rf /etc/plexlm /var/lib/plexlm /var/cache/plexlm /etc/systemd/system/plexlm.service.d
+    if id plexlm >/dev/null 2>&1; then
+        deluser --quiet --system plexlm >/dev/null 2>&1 || true
+    fi
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

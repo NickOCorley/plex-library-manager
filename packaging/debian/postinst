@@ -1,0 +1,50 @@
+#!/bin/sh
+set -e
+
+if [ "$1" != "configure" ]; then
+    exit 0
+fi
+
+# Run as the Plex user so we can see and change exactly what Plex can; otherwise a dedicated user.
+if id plex >/dev/null 2>&1; then
+    SERVICE_USER=plex
+else
+    SERVICE_USER=plexlm
+    if ! id plexlm >/dev/null 2>&1; then
+        adduser --system --group --no-create-home --home /var/lib/plexlm --quiet plexlm
+    fi
+    echo "plex-library-manager: Plex user not found; running as '$SERVICE_USER'." >&2
+    echo "  Give it write access to your media folders, or set the user in" >&2
+    echo "  /etc/systemd/system/plexlm.service.d/10-user.conf" >&2
+fi
+SERVICE_GROUP="$(id -gn "$SERVICE_USER")"
+
+mkdir -p /etc/plexlm /var/lib/plexlm /var/cache/plexlm
+chown root:"$SERVICE_GROUP" /etc/plexlm
+chmod 750 /etc/plexlm
+[ -f /etc/plexlm/config.yaml ] && chgrp "$SERVICE_GROUP" /etc/plexlm/config.yaml && chmod 640 /etc/plexlm/config.yaml
+chown -R "$SERVICE_USER:$SERVICE_GROUP" /var/lib/plexlm
+chmod 750 /var/lib/plexlm
+
+DROPIN=/etc/systemd/system/plexlm.service.d/10-user.conf
+if [ ! -f "$DROPIN" ] || grep -q 'managed by plex-library-manager' "$DROPIN"; then
+    mkdir -p "$(dirname "$DROPIN")"
+    cat > "$DROPIN" <<EOF
+# managed by plex-library-manager (remove this line to keep your own changes)
+[Service]
+User=$SERVICE_USER
+Group=$SERVICE_GROUP
+EOF
+fi
+
+python3 -m compileall -q /usr/lib/python3/dist-packages/plexlm >/dev/null 2>&1 || true
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ -z "$2" ]; then
+        # fresh install: start both timers now and on every boot
+        systemctl enable --now plexlm.timer plexlm-update.timer >/dev/null 2>&1 || true
+    fi
+fi
+
+exit 0

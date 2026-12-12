@@ -1,0 +1,431 @@
+"""Work out what should change in a library. Pure functions over an inventory: nothing here touches disk.
+
+A Plan is a list of moves (old relative path -> new relative path) plus a list of junk files that go to
+the cleanup folder. Paths inside a plan always use '/' as separator.
+"""
+from __future__ import annotations
+
+import fnmatch
+import os
+import re
+import time
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+from . import naming as N
+
+DEFAULT_IGNORE = ('.*', 'Rubbish', '_PlexCleanup', '@eaDir', '#recycle', '$RECYCLE.BIN', 'lost+found',
+                  'System Volume Information')
+DEFAULT_KEEP = ('poster.*', 'fanart.*', 'folder.*', 'banner.*', 'backdrop.*', 'theme.mp3', 'logo.*', 'clearart.*')
+
+TIDY_MOVIE = re.compile(r'^.+ \((?:19|20)\d{2}\)(?: \{edition-[^}]+\})?$')
+YEAR_SUFFIX = re.compile(r'\s*\(((?:19|20)\d{2})\)\s*$')
+
+
+@dataclass(frozen=True)
+class Entry:
+    rel: str        # '/'-separated path relative to the library root
+    size: int
+    mtime: float
+
+
+@dataclass
+class PlanOptions:
+    keep_sub_langs: frozenset = frozenset({'en', 'und'})
+    sample_max_bytes: int = 50 * 2 ** 20
+    min_age_seconds: float = 3600.0
+    ignore: Tuple[str, ...] = DEFAULT_IGNORE
+    keep_patterns: Tuple[str, ...] = DEFAULT_KEEP
+    now: Optional[float] = None
+
+
+@dataclass
+class Plan:
+    library: str
+    kind: str
+    base: str
+    moves: List[Tuple[str, str]] = field(default_factory=list)
+    junk: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    sizes: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def empty(self) -> bool:
+        return not self.moves and not self.junk
+
+    @property
+    def junk_bytes(self) -> int:
+        return sum(self.sizes.get(j, 0) for j in self.junk)
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> 'Plan':
+        d = dict(d)
+        d['moves'] = [tuple(m) for m in d.get('moves', [])]
+        return cls(**d)
+
+
+# ------------------------------------------------------------------ shared helpers
+
+def _parts(rel: str) -> List[str]:
+    return rel.split('/')
+
+
+def _ext(name: str) -> str:
+    return os.path.splitext(name)[1].lower()
+
+
+def _stem(name: str) -> str:
+    return os.path.splitext(name)[0]
+
+
+def _matches(name: str, patterns: Iterable[str]) -> bool:
+    n = name.lower()
+    return any(fnmatch.fnmatchcase(n, p.lower()) for p in patterns)
+
+
+def _group(entries: Sequence[Entry], opts: PlanOptions, plan: Plan) -> Dict[str, List[Entry]]:
+    """Group by top-level folder/file, dropping ignored names and anything still downloading."""
+    now = opts.now if opts.now is not None else time.time()
+    groups: Dict[str, List[Entry]] = defaultdict(list)
+    for e in entries:
+        groups[_parts(e.rel)[0]].append(e)
+    out = {}
+    for top, files in groups.items():
+        if _matches(top, opts.ignore):
+            continue
+        if any(_ext(f.rel) in N.PARTIAL_EXT or now - f.mtime < opts.min_age_seconds for f in files):
+            plan.skipped.append(top)
+            continue
+        out[top] = files
+    return dict(sorted(out.items(), key=lambda kv: kv[0].lower()))
+
+
+def _pick_subs(items: Sequence[Tuple[str, Entry]], ref_stems: Mapping[str, str], keep_langs: frozenset,
+               junk: List[str]) -> Dict[tuple, Entry]:
+    """items: (owner key, subtitle entry). Keeps the largest subtitle per owner/language/flags."""
+    best: Dict[tuple, Entry] = {}
+    for owner, e in items:
+        fname = _parts(e.rel)[-1]
+        lang, forced, sdh = N.parse_sub_lang(_stem(fname), ref_stems.get(owner))
+        if lang not in keep_langs:
+            junk.append(e.rel)
+            continue
+        key = (owner, lang, forced, sdh, _ext(fname))
+        prev = best.get(key)
+        if prev is None or e.size > prev.size:
+            if prev is not None:
+                junk.append(prev.rel)
+            best[key] = e
+        else:
+            junk.append(e.rel)
+    # an unlabelled .srt next to a properly labelled one is a duplicate
+    labelled = {(k[0], k[4]) for k in best if k[1] != 'und' and not k[2]}
+    for k in [k for k in best if k[1] == 'und' and k[4] == '.srt' and (k[0], k[4]) in labelled]:
+        junk.append(best.pop(k).rel)
+    return best
+
+
+def _finalize(plan: Plan, entries: Sequence[Entry]) -> Plan:
+    """Unify folder spelling, resolve name clashes, drop no-op moves."""
+    existing = {e.rel.lower() for e in entries}
+    fcase: Dict[str, str] = {}
+    norm: List[Tuple[str, str]] = []
+    for s, d in plan.moves:
+        top, _, rest = d.partition('/')
+        top = fcase.setdefault(top.lower(), top)
+        norm.append((s, f'{top}/{rest}' if rest else top))
+
+    moving_away = {s.lower() for s, d in norm if s != d} | {j.lower() for j in plan.junk}
+    taken: Dict[str, str] = {d.lower(): s for s, d in norm if s == d}
+    out: List[Tuple[str, str]] = []
+    for s, d in norm:
+        if s == d:
+            continue
+        dl = d.lower()
+        if dl != s.lower() and (dl in taken or (dl in existing and dl not in moving_away)):
+            if _ext(d) in N.SUB_EXT:
+                plan.notes.append(f'DUPLICATE SUBTITLE, sent to cleanup: {s}')
+                plan.junk.append(s)
+                continue
+            stem, ext = os.path.splitext(d)
+            n = 2
+            while f'{stem} - v{n}{ext}'.lower() in taken or f'{stem} - v{n}{ext}'.lower() in existing:
+                n += 1
+            other = taken.get(dl, d)
+            d = f'{stem} - v{n}{ext}'
+            dl = d.lower()
+            plan.notes.append(f'SECOND COPY, kept as another version: {s} -> {d} (already have {other})')
+        taken[dl] = s
+        out.append((s, d))
+    plan.moves = out
+    plan.junk = sorted(set(plan.junk), key=str.lower)
+    return plan
+
+
+# ------------------------------------------------------------------ movies
+
+def plan_movies(library: str, base: str, entries: Sequence[Entry], opts: Optional[PlanOptions] = None,
+                overrides: Optional[Mapping[str, str]] = None) -> Plan:
+    opts = opts or PlanOptions()
+    overrides = overrides or {}
+    plan = Plan(library, 'movies', base, sizes={e.rel: e.size for e in entries})
+    moves, junk, notes = plan.moves, plan.junk, plan.notes
+
+    for top, files in _group(entries, opts, plan).items():
+        is_file = len(files) == 1 and files[0].rel == top
+        mains: List[Entry] = []
+        extras: List[Tuple[Entry, str]] = []
+        subs: List[Entry] = []
+        keeps: List[Entry] = []
+        other: List[str] = []
+        for e in files:
+            parts = _parts(e.rel)
+            fname, dirs = parts[-1], parts[1:-1]
+            ext = _ext(fname)
+            in_extra = any(N.is_extra_dir(d) for d in dirs)
+            if ext in N.VIDEO_EXT:
+                if N.is_sample(fname, dirs) or (e.size < opts.sample_max_bytes and not in_extra):
+                    other.append(e.rel)
+                elif in_extra:
+                    extras.append((e, N.extra_category(dirs)))
+                else:
+                    mains.append(e)
+            elif ext in N.SUB_EXT and not in_extra:
+                subs.append(e)
+            elif not dirs and not is_file and _matches(fname, opts.keep_patterns):
+                keeps.append(e)
+            else:
+                other.append(e.rel)
+
+        if not mains:
+            notes.append(f'NO VIDEO, whole folder goes to cleanup: {top}')
+            junk.extend(e.rel for e in files)
+            continue
+
+        stems = {m.rel: _stem(_parts(m.rel)[-1]) for m in mains}
+        versions = bool(not is_file and TIDY_MOVIE.match(top)
+                        and all(stems[m.rel].lower().startswith(top.lower()) for m in mains))
+        collection = len(mains) > 1 and not versions
+
+        targets: Dict[str, Tuple[str, str]] = {}
+        failed = False
+        for m in mains:
+            parts = _parts(m.rel)
+            fname, stem = parts[-1], stems[m.rel]
+            if versions:                         # already tidy: keep file names as they are
+                targets[m.rel] = (top, stem)
+                continue
+            ov = overrides.get(fname) or (None if collection else overrides.get(top))
+            if ov:
+                folder, fbase = ov.split('|', 1) if '|' in ov else (ov, ov)
+                targets[m.rel] = (folder, fbase)
+                continue
+            if collection:
+                srcs = []
+                if len(parts) >= 3 and sum(1 for o in mains if _parts(o.rel)[:-1] == parts[:-1]) == 1:
+                    srcs.append(parts[-2])
+                srcs.append(stem)
+            else:
+                srcs = [stem] if is_file else [top, stem]
+            title, year, used = None, None, srcs[0]
+            for s in srcs:
+                t, y = N.parse_movie(s, strip_index=collection)
+                if t and y:
+                    title, year, used = t, y, s
+                    break
+            if not year:
+                title, _ = N.parse_movie(srcs[0], strip_index=collection)
+                if title:
+                    notes.append(f'NO YEAR FOUND (add an override if Plex mis-matches): {m.rel} -> {title}')
+            if not title:
+                notes.append(f'COULD NOT WORK OUT A TITLE, left alone: {m.rel}')
+                failed = True
+                break
+            ed = N.edition_of(used) or (None if collection else N.edition_of(top)) or N.edition_of(fname)
+            name = f'{title} ({year})' if year else title
+            if ed:
+                name = f'{name} {{edition-{ed}}}'
+            targets[m.rel] = (name, name)
+        if failed:
+            continue
+
+        def owner_of(e: Entry) -> Optional[str]:
+            if len(mains) == 1:
+                return mains[0].rel
+            parts = _parts(e.rel)
+            same_dir = [m for m in mains if _parts(m.rel)[:-1] == parts[:-1]]
+            if len(same_dir) == 1 and not versions:
+                return same_dir[0].rel
+            sub = N._alnum(_stem(parts[-1]))
+
+            def score(m: Entry) -> Tuple[int, int]:
+                return len(os.path.commonprefix([N._alnum(stems[m.rel]), sub])), -len(stems[m.rel])
+            best = max(mains, key=score)
+            return best.rel if score(best)[0] >= 8 else None
+
+        items = []
+        for e in subs:
+            o = owner_of(e)
+            if o is None:
+                junk.append(e.rel)
+            else:
+                items.append((o, e))
+        for (o, lang, forced, sdh, ext), e in _pick_subs(items, stems, opts.keep_sub_langs, junk).items():
+            folder, fbase = targets[o]
+            moves.append((e.rel, f'{folder}/{N.sub_name(fbase, lang, forced, sdh, ext)}'))
+        for m in mains:
+            folder, fbase = targets[m.rel]
+            moves.append((m.rel, f'{folder}/{fbase}{_ext(m.rel)}'))
+
+        if collection:
+            for e, _cat in extras:
+                notes.append(f'EXTRA INSIDE A BOX SET, sent to cleanup: {e.rel}')
+                junk.append(e.rel)
+            junk.extend(k.rel for k in keeps)
+        else:
+            folder = targets[mains[0].rel][0]
+            for e, cat in extras:
+                moves.append((e.rel, f'{folder}/{cat}/{N.safe_name(_parts(e.rel)[-1])}'))
+            for k in keeps:
+                moves.append((k.rel, f'{folder}/{_parts(k.rel)[-1]}'))
+        junk.extend(other)
+
+    return _finalize(plan, entries)
+
+
+# ------------------------------------------------------------------ TV
+
+_SHOW_HEAD_SPLIT = re.compile(r'(?i)[ ._\-(\[]+(?:season|complete|s\d{1,2}(?:[ ._\-]|$))')
+
+
+def _show_key(name: str) -> Tuple[str, Optional[str]]:
+    m = YEAR_SUFFIX.search(name)
+    year = m.group(1) if m else None
+    title = YEAR_SUFFIX.sub('', name)
+    return N._alnum(N.norm(title)), year
+
+
+def guess_show(top: str, is_file: bool) -> str:
+    src = _stem(top) if is_file else top
+    start = N.episode_match_start(src)
+    head = src[:start] if start else _SHOW_HEAD_SPLIT.split(src)[0]
+    title, year = N.parse_movie(head)
+    return f'{title} ({year})' if year else title
+
+
+def plan_tv(library: str, base: str, entries: Sequence[Entry], opts: Optional[PlanOptions] = None,
+            shows: Optional[Mapping[str, str]] = None) -> Plan:
+    opts = opts or PlanOptions()
+    shows = shows or {}
+    plan = Plan(library, 'tv', base, sizes={e.rel: e.size for e in entries})
+    moves, junk, notes = plan.moves, plan.junk, plan.notes
+    groups = _group(entries, opts, plan)
+
+    # Known show folders (already tidy, or named by an override) so new downloads merge into them.
+    tops_all = {_parts(e.rel)[0]: ('/' not in e.rel) for e in entries}
+    known: Dict[str, str] = {}
+    for top, is_file in tops_all.items():
+        target = shows.get(top) or (top if not is_file and guess_show(top, False) == top else None)
+        if target:
+            known.setdefault(_show_key(target)[0], target)
+
+    def resolve(top: str, is_file: bool) -> str:
+        if top in shows:
+            return shows[top]
+        g = guess_show(top, is_file)
+        key, year = _show_key(g)
+        existing = known.get(key)
+        if existing and (year is None or _show_key(existing)[1] in (None, year)):
+            return existing
+        if g != top:
+            notes.append(f'SHOW NAME GUESSED (add an override if wrong): {top} -> {g}')
+        return g
+
+    # Episodes are collected across all folders, so two copies of a season in different folders
+    # are treated as duplicates (the larger file wins) instead of piling up as "versions".
+    eps: Dict[Tuple[str, N.Episode], Entry] = {}
+    show_of: Dict[str, str] = {}
+    sub_items: List[Tuple[Tuple[str, N.Episode], Entry]] = []
+
+    for top, files in groups.items():
+        is_file = len(files) == 1 and files[0].rel == top
+        show = resolve(top, is_file)
+        if not show:
+            notes.append(f'COULD NOT WORK OUT A SHOW NAME, left alone: {top}')
+            continue
+        show = show_of.setdefault(show.lower(), show)
+        subs: List[Entry] = []
+        for e in files:
+            parts = _parts(e.rel)
+            fname, dirs = parts[-1], parts[1:-1]
+            ext = _ext(fname)
+            in_extra = any(N.is_extra_dir(d) for d in dirs)
+            if ext in N.VIDEO_EXT:
+                if N.is_sample(fname, dirs):
+                    junk.append(e.rel)
+                    continue
+                if in_extra:
+                    season = N.season_of_dirs([d for d in dirs if not N.is_extra_dir(d)])
+                    cat = N.extra_category(dirs)
+                    where = f'{show}/Season {season:02d}/{cat}' if season is not None else f'{show}/{cat}'
+                    moves.append((e.rel, f'{where}/{N.safe_name(fname)}'))
+                    continue
+                ep = N.parse_episode(fname)
+                if not ep:
+                    notes.append(f'NO EPISODE NUMBER, left in place: {e.rel}')
+                    continue
+                key = (show, ep)
+                if key in eps:
+                    a, b = eps[key], e
+                    keep, drop = (a, b) if a.size >= b.size else (b, a)
+                    eps[key] = keep
+                    junk.append(drop.rel)
+                    notes.append(f'DUPLICATE EPISODE S{ep[0]:02d}E{ep[1]:02d} of {show}: kept {keep.rel}, '
+                                 f'sent {drop.rel} to cleanup')
+                else:
+                    eps[key] = e
+            elif ext in N.SUB_EXT and not in_extra:
+                subs.append(e)
+            elif not dirs and not is_file and _matches(fname, opts.keep_patterns):
+                moves.append((e.rel, f'{show}/{fname}'))
+            else:
+                junk.append(e.rel)
+        for e in subs:
+            parts = _parts(e.rel)
+            ep = N.parse_episode(parts[-1]) or next(
+                (N.parse_episode(d) for d in reversed(parts[1:-1]) if N.parse_episode(d)), None)
+            sub_items.append(((show, ep), e))
+
+    def ep_base(show: str, k: N.Episode) -> str:
+        s, ep, ep2, part = k
+        return (f'{show} - S{s:02d}E{ep:02d}' + (f'-E{ep2:02d}' if ep2 else '')
+                + (f' - Part {part}' if part else ''))
+
+    for (show, k), e in eps.items():
+        moves.append((e.rel, f'{show}/Season {k[0]:02d}/{ep_base(show, k)}{_ext(e.rel)}'))
+
+    items = []
+    for key, e in sub_items:
+        if key[1] is None or key not in eps:
+            junk.append(e.rel)
+        else:
+            items.append((key, e))
+    ref = {key: _stem(_parts(e.rel)[-1]) for key, e in eps.items()}
+    for ((show, ep), lang, forced, sdh, ext), e in _pick_subs(items, ref, opts.keep_sub_langs, junk).items():
+        moves.append((e.rel, f'{show}/Season {ep[0]:02d}/{N.sub_name(ep_base(show, ep), lang, forced, sdh, ext)}'))
+
+    return _finalize(plan, entries)
+
+
+def plan_library(kind: str, library: str, base: str, entries: Sequence[Entry], opts: Optional[PlanOptions] = None,
+                 overrides: Optional[Mapping[str, str]] = None) -> Plan:
+    if kind == 'movies':
+        return plan_movies(library, base, entries, opts, overrides)
+    if kind == 'tv':
+        return plan_tv(library, base, entries, opts, overrides)
+    raise ValueError(f'unknown library type {kind!r} (expected movies or tv)')

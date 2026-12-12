@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .deb
+        run: bash packaging/build-deb.sh
+      - name: Install it like a user would
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./build/*.deb
+          plexlm --version
+          systemctl list-unit-files 'plexlm*'
+          test -f /etc/apt/apt.conf.d/80plexlm-update
+          sudo apt-get remove -y -qq plex-library-manager
+          sudo apt-get purge -y -qq plex-library-manager

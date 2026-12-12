@@ -1,0 +1,45 @@
+name: Release
+
+# Bump __version__ in src/plexlm/__init__.py, commit, then:  git tag v0.2.0 && git push origin v0.2.0
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag must match the version in the code
+        run: |
+          code="v$(sed -n "s/^__version__ = '\(.*\)'/\1/p" src/plexlm/__init__.py)"
+          if [ "$code" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match __version__ ($code)"; exit 1
+          fi
+      - name: Test
+        run: |
+          pip install -e ".[dev]"
+          pytest -q
+      - name: Build .deb
+        run: bash packaging/build-deb.sh
+      - name: Smoke-test the package
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ./build/*.deb
+          test "$(plexlm --version)" = "plexlm ${GITHUB_REF_NAME#v}"
+      - name: Checksums
+        run: |
+          cp install.sh build/
+          cd build && sha256sum *.deb install.sh > SHA256SUMS && cat SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" build/*.deb build/install.sh build/SHA256SUMS \
+            --title "$GITHUB_REF_NAME" --generate-notes

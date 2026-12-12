@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Your own library data: overrides and one-off previews stay local
+overrides.yaml
+overrides.json
+plan_*.json
+preview_*.txt
+config.yaml

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check GitHub for a newer Plex Library Manager and install it
+Documentation=https://github.com/NickOCorley/plex-library-manager
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/plexlm self-update --auto
+TimeoutStartSec=30min

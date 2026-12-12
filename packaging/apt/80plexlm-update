@@ -1,0 +1,5 @@
+// Plex Library Manager: after every `apt update`, check GitHub for a newer release in the background.
+// The check honours updates.auto_install in /etc/plexlm/config.yaml. Delete this file to turn the hook off.
+APT::Update::Post-Invoke-Success {
+  "if [ -d /run/systemd/system ] && [ -x /usr/bin/plexlm ]; then systemctl start --no-block plexlm-update.service >/dev/null 2>&1 || true; fi";
+};

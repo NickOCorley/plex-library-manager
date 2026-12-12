@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily update check for Plex Library Manager
+
+[Timer]
+OnBootSec=15min
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
