@@ -138,6 +138,20 @@ reference is [`config.example.yaml`](config.example.yaml). Useful ones:
 `keep_subtitle_languages`, `subtitles.languages`, `min_age_minutes`, `quarantine_dir`, and `libraries` (if you'd
 rather list folders yourself than use `auto`).
 
+## Plex apt repository error
+
+If `apt update` says `The repository 'https://downloads.plex.tv/repo/deb public Release' no longer has a Release
+file`, your server still points at Plex's retired repository. Switch it to the current one:
+
+```bash
+grep -rl 'downloads.plex.tv/repo/deb' /etc/apt/sources.list /etc/apt/sources.list.d/   # shows the file(s)
+curl -fsSL https://downloads.plex.tv/plex-keys/PlexSign.key | sudo gpg --dearmor -o /usr/share/keyrings/plex.gpg
+echo 'deb [signed-by=/usr/share/keyrings/plex.gpg] https://repo.plex.tv/deb/ public main' \
+  | sudo tee /etc/apt/sources.list.d/plexmediaserver.list
+# then delete or comment out the old downloads.plex.tv line in any other file grep listed
+sudo apt update
+```
+
 ## Uninstall
 
 ```bash

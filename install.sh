@@ -14,8 +14,20 @@ fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || fail "run as root:  curl -fsSL ... | sudo bash"
 command -v apt-get >/dev/null || fail "this installer supports Debian/Ubuntu (apt) only"
 command -v systemctl >/dev/null || fail "systemd is required"
+apt_update() {
+  # A broken third-party repository (e.g. Plex's retired downloads.plex.tv/repo/deb) makes `apt-get update`
+  # fail even though everything we need is still available, so warn instead of stopping.
+  if ! apt-get update -qq 2>"$1"; then
+    echo "Warning: 'apt-get update' reported problems (continuing anyway):" >&2
+    sed 's/^/    /' "$1" >&2
+    if grep -q 'downloads.plex.tv/repo/deb' "$1"; then
+      echo "    Plex moved its apt repository; see https://github.com/$REPO#plex-apt-repository-error" >&2
+    fi
+  fi
+}
+
 for tool in curl python3 sha256sum; do
-  command -v "$tool" >/dev/null || { apt-get update -qq && apt-get install -y -qq curl python3 coreutils >/dev/null; break; }
+  command -v "$tool" >/dev/null || { apt_update /dev/null; apt-get install -y -qq curl python3 coreutils >/dev/null; break; }
 done
 
 if [[ -d /var/lib/plexmediaserver || -d /var/snap/plexmediaserver ]]; then
@@ -47,8 +59,9 @@ curl -fsSL "$SUMS_URL" -o "$TMP/SHA256SUMS"
 (cd "$TMP" && grep " $DEB\$" SHA256SUMS | sha256sum -c --quiet -) || fail "checksum mismatch, not installing"
 
 say "Installing"
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$TMP/$DEB" >/dev/null
+apt_update "$TMP/apt-update.log"
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$TMP/$DEB" >/dev/null \
+  || fail "apt-get could not install $DEB (see the messages above)"
 echo "    installed $(plexlm --version)"
 
 if [[ -e /dev/tty ]] && (exec </dev/tty) 2>/dev/null; then

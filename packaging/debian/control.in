@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: NickOCorley <NickOCorley@users.noreply.github.com>
 Installed-Size: @SIZE@
-Depends: python3 (>= 3.9), python3-yaml, python3-requests, systemd
+Depends: python3 (>= 3.10), python3-yaml, python3-requests, systemd
 Recommends: ffmpeg
 Section: video
 Priority: optional
